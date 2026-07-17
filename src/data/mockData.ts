@@ -13,6 +13,26 @@ export const researchModes = [
   { id: 'expert', name: '专家级', description: '约6-8分钟，创新板块+最深' },
 ]
 
+export const availableModels = [
+  { id: 'glm-4-flash', name: 'GLM-4 Flash', provider: '智谱', desc: '快速响应，需求分析+检索+撰写', speed: 5, intelligence: 3, cost: 1, badge: '主力', badgeColor: 'bg-green-100 text-green-600' },
+  { id: 'deepseek-chat', name: 'DeepSeek V3', provider: 'DeepSeek', desc: '顶级推理，128K上下文，策略深度分析', speed: 3, intelligence: 5, cost: 2, badge: '策略', badgeColor: 'bg-blue-100 text-blue-600' },
+]
+
+// 调研模式 → 推荐模型
+export const modeRecommendedModel: Record<string, string> = {
+  quick: 'glm-4-flash',
+  deep: 'glm-4-flash',
+  expert: 'glm-4-flash',
+}
+
+// Agent → 实际调用的 LLM Provider
+export const agentLLMMapping = [
+  { agent: '程哲', role: '需求分析', provider: '智谱 GLM-4 Flash', color: '#22c55e' },
+  { agent: '沈砚', role: '检索取证', provider: '博查 Web Search', color: '#f59e0b' },
+  { agent: '林墨', role: '策略分析', provider: 'DeepSeek V3', color: '#3b82f6' },
+  { agent: '苏婉', role: '报告撰写', provider: '智谱 GLM-4 Flash', color: '#8b5cf6' },
+]
+
 export const samplePrompts = [
   {
     title: '新能源车竞争格局',
@@ -67,24 +87,10 @@ export const timeOptions = [
 ]
 
 export const agentList = [
-  { id: 1, name: '程哲', role: '发现', avatar: 'CZ', color: '#22c55e' },
-  { id: 2, name: '沈砚', role: '执行', avatar: 'SY', color: '#f59e0b' },
-  { id: 3, name: '林墨', role: '分析', avatar: 'LM', color: '#3b82f6' },
-  { id: 4, name: '苏婉', role: '撰写', avatar: 'SW', color: '#8b5cf6' },
-  { id: 5, name: '陈默', role: '质检', avatar: 'CM', color: '#ef4444' },
-  { id: 6, name: '周扬', role: '策划', avatar: 'ZY', color: '#ec4899' },
-  { id: 7, name: '吴磊', role: '汇总', avatar: 'WL', color: '#06b6d4' },
-]
-
-export const taskPipeline = [
-  { id: '1', name: '需求理解', status: 'completed', agent: '程哲' },
-  { id: '2', name: '发现', status: 'completed', agent: '程哲' },
-  { id: '3', name: '编排派遣', status: 'completed', agent: '沈砚' },
-  { id: '4', name: '证据采集', status: 'in_progress', agent: '程哲' },
-  { id: '5', name: '交叉分析', status: 'pending', agent: '林墨' },
-  { id: '6', name: '报告撰写', status: 'pending', agent: '苏婉' },
-  { id: '7', name: '质检审核', status: 'pending', agent: '陈默' },
-  { id: '8', name: '签发交付', status: 'pending', agent: '吴磊' },
+  { id: 1, name: '程哲', role: '需求分析', avatar: 'CZ', color: '#22c55e', llm: 'Claude Opus / GPT-4o' },
+  { id: 2, name: '沈砚', role: '检索取证', avatar: 'SY', color: '#f59e0b', llm: 'GLM-4 Flash' },
+  { id: 3, name: '林墨', role: '策略分析', avatar: 'LM', color: '#3b82f6', llm: 'Claude Opus / DeepSeek-R1' },
+  { id: 4, name: '苏婉', role: '报告撰写', avatar: 'SW', color: '#8b5cf6', llm: 'Claude Sonnet / GPT-4o' },
 ]
 
 export const decisionLogs = [
@@ -269,12 +275,15 @@ export const intelligenceOverview = [
 ]
 
 export const allExperts = [
-  { id: 1, name: '程哲', role: '发现专家', specialty: '市场洞察、竞品发现', color: '#22c55e' },
-  { id: 2, name: '沈砚', role: '执行专家', specialty: '任务编排、深度检索', color: '#f59e0b' },
-  { id: 3, name: '林墨', role: '分析专家', specialty: '交叉分析、数据挖掘', color: '#3b82f6' },
-  { id: 4, name: '苏婉', role: '撰写专家', specialty: '报告撰写、结构化输出', color: '#8b5cf6' },
-  { id: 5, name: '陈默', role: '质检专家', specialty: '质量审核、可信度评估', color: '#ef4444' },
-  { id: 6, name: '周扬', role: '策划专家', specialty: '调研策划、维度设计', color: '#ec4899' },
-  { id: 7, name: '吴磊', role: '汇总专家', specialty: '结论汇总、知识图谱', color: '#06b6d4' },
-  { id: 8, name: '张婷', role: '数据专家', specialty: '数据分析、趋势研判', color: '#10b981' },
+  { id: 1, name: '程哲', role: '需求分析', specialty: '需求理解、领域识别、竞品发现', color: '#22c55e', recommendedLLM: 'Claude Opus / GPT-4o' },
+  { id: 2, name: '沈砚', role: '检索取证', specialty: 'Web检索、证据采集、可信度评估', color: '#f59e0b', recommendedLLM: 'GLM-4 Flash' },
+  { id: 3, name: '林墨', role: '策略分析', specialty: 'SWOT分析、竞争策略、深度推理', color: '#3b82f6', recommendedLLM: 'Claude Opus / DeepSeek-R1' },
+  { id: 4, name: '苏婉', role: '报告撰写', specialty: '结构化报告、麦肯锡风格输出', color: '#8b5cf6', recommendedLLM: 'Claude Sonnet / GPT-4o' },
+]
+
+export const taskPipeline: { id: string; name: string; status: 'pending' | 'in_progress' | 'completed'; agent: string; icon: string }[] = [
+  { id: '1', name: '需求分析', status: 'pending', agent: '程哲', icon: 'Search' },
+  { id: '2', name: '检索取证', status: 'pending', agent: '沈砚', icon: 'Database' },
+  { id: '3', name: '策略分析', status: 'pending', agent: '林墨', icon: 'BarChart3' },
+  { id: '4', name: '报告撰写', status: 'pending', agent: '苏婉', icon: 'FileText' },
 ]

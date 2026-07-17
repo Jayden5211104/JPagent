@@ -11,12 +11,16 @@
  *   GET    /api/experts             — 专家统计
  *   GET    /api/intelligence        — 竞争情报概览
  */
+import { config } from 'dotenv';
+config(); // 本地开发加载 .env，Vercel 自动注入环境变量
 import express from 'express';
 import cors from 'cors';
 import morgan from 'morgan';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { createOrchestrator } from './services/orchestrator';
 import { AGENT_CONFIG } from './services/prompts';
+import { chat } from './services/llm';
+import { ANALYST_PROMPT } from './services/prompts';
 import type { TaskConfig } from './services/orchestrator';
 
 // ============================================
@@ -46,6 +50,43 @@ app.use(express.urlencoded({ limit: '10mb', extended: true }));
 app.use((req, _res, next) => {
   if (req.url.startsWith('/api/')) req.url = req.url.slice(4);
   next();
+});
+
+// ============================================
+// POST /research/analyze — 分析需求（Clarify页面调用）
+// ============================================
+app.post('/research/analyze', async (req, res) => {
+  try {
+    const { query, model } = req.body;
+    if (!query?.trim()) return res.status(400).json({ error: '查询不能为空' });
+
+    // 用需求分析师 prompt 分析领域和竞品
+    const result = await chat(ANALYST_PROMPT,
+      `调研需求：${query}\n请识别目标领域、列出候选竞品（5-8个）和推荐调研维度。`,
+      { maxTokens: 2048 }
+    );
+
+    // 解析 JSON
+    let parsed: any = {};
+    try {
+      const m = result.content.match(/\{[\s\S]*\}/);
+      parsed = m ? JSON.parse(m[0]) : {};
+    } catch {}
+
+    res.json({
+      success: true,
+      data: {
+        domain: parsed.domain || '未识别领域',
+        targetProduct: parsed.targetProduct || query,
+        competitors: parsed.competitors || [],
+        dimensions: parsed.dimensions || ['功能对比', '定价策略', '用户口碑', '技术架构', '商业模式'],
+        suggestedPerspective: parsed.suggestedPerspective || 'pm',
+        briefing: parsed.briefing || '',
+      },
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 // ============================================
@@ -89,18 +130,23 @@ app.post('/research/start', async (req, res) => {
       targetUserGroup: body.targetUserGroup || '不限',
       timeOption: body.timeOption || '优先最新（近一月）',
       additionalInfo: body.additionalInfo || '',
+      recognitionConfirm: body.recognitionConfirm || 'accurate',
+      model: body.model || 'glm-4-flash',
+      customPrompts: body.customPrompts || {},
     });
 
-    // 前台返回任务ID
+    // 前台立即返回任务ID，不等待编排器
     res.json({ success: true, taskId: task.id, message: '调研已启动' });
 
-    // 后台运行编排器
-    try {
-      await orchestrator.pipeline.run();
-    } catch (e: any) {
-      console.error('编排器错误:', e);
-      await getSupabase().from('research_tasks').update({ status: 'failed' }).eq('id', task.id);
-    }
+    // 后台独立运行编排器（Promise 链，不阻塞）
+    (async () => {
+      try {
+        await orchestrator.pipeline.run();
+      } catch (e: any) {
+        console.error('编排器错误:', e.message || e);
+        try { await getSupabase().from('research_tasks').update({ status: 'failed' }).eq('id', task.id); } catch {}
+      }
+    })();
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -243,11 +289,13 @@ app.get('/report/:taskId', async (req, res) => {
         } : null,
         evidence: (evidence || []).map(e => ({
           id: e.id,
-          source: e.source === 'web' ? 'web' : '官方',
-          title: e.title,
+          source: e.title?.split(' | ')[0] === '官方' ? '官方' : (e.url || '').includes('github') ? '官方' : 'web',
+          title: e.title?.includes(' | ') ? e.title.split(' | ').slice(1).join(' | ') : e.title,
           snippet: e.snippet,
           credibility: e.credibility,
           timeRange: e.time_range || '近期',
+          url: e.url,
+          siteName: e.title?.split(' | ')[0] || extractDomain(e.url),
         })),
       },
     });
@@ -261,18 +309,140 @@ app.get('/report/:taskId', async (req, res) => {
 // ============================================
 app.get('/knowledge', async (_req, res) => {
   try {
-    // 从 evidence 表聚合知识库
-    const { data: tasks } = await getSupabase().from('reports').select('task_id,title,evidence_count,created_at').order('created_at', { ascending: false }).limit(20);
+    // 从 reports + evidence 表聚合真实知识库数据
+    const { data: tasks } = await getSupabase()
+      .from('reports')
+      .select('task_id,title,evidence_count,created_at')
+      .order('created_at', { ascending: false })
+      .limit(20);
 
-    const knowledge = (tasks || []).map((t: any) => ({
-      id: t.task_id,
-      name: t.title?.slice(0, 30) || '未知调研',
-      count: t.evidence_count || 0,
-      lastUpdated: new Date(t.created_at).toISOString().split('T')[0],
-      children: [],
-    }));
+    const folders = [];
+    for (const t of (tasks || [])) {
+      // 取得该任务的所有证据，按竞品分组
+      const { data: evidence } = await getSupabase()
+        .from('evidence')
+        .select('competitor_name,title,url,source,credibility,created_at')
+        .eq('task_id', t.task_id)
+        .order('credibility', { ascending: false });
 
-    res.json({ success: true, data: knowledge });
+      // 按竞品分组
+      const byCompetitor: Record<string, any[]> = {};
+      for (const e of (evidence || [])) {
+        const comp = e.competitor_name || '通用';
+        if (!byCompetitor[comp]) byCompetitor[comp] = [];
+        byCompetitor[comp].push({
+          id: e.title?.slice(0, 30) || '未知',
+          title: e.title?.split(' | ').slice(1).join(' | ') || e.title || '未知标题',
+          url: e.url || '#',
+          source: e.source || 'web',
+          credibility: e.credibility || 50,
+          date: new Date(e.created_at).toISOString().split('T')[0],
+        });
+      }
+
+      folders.push({
+        id: t.task_id,
+        name: t.title?.slice(0, 40) || '未知调研',
+        count: t.evidence_count || 0,
+        lastUpdated: new Date(t.created_at).toISOString().split('T')[0],
+        competitors: Object.entries(byCompetitor).map(([name, items]) => ({
+          name,
+          count: items.length,
+          items,
+        })),
+      });
+    }
+
+    res.json({ success: true, data: folders });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ============================================
+// GET /knowledge/:taskId — 单个任务的证据详情
+// ============================================
+app.get('/knowledge/:taskId', async (req, res) => {
+  try {
+    const { data: evidence } = await getSupabase()
+      .from('evidence')
+      .select('competitor_name,title,url,source,credibility,snippet,dimension,created_at')
+      .eq('task_id', req.params.taskId)
+      .order('credibility', { ascending: false });
+
+    res.json({ success: true, data: evidence || [] });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ============================================
+// DELETE /knowledge/evidence/:id — 删除单条证据
+// ============================================
+app.delete('/knowledge/evidence/:id', async (req, res) => {
+  try {
+    const { error } = await getSupabase().from('evidence').delete().eq('id', req.params.id);
+    if (error) return res.status(400).json({ error: '删除失败', details: error.message });
+    res.json({ success: true, message: '证据已删除' });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ============================================
+// PUT /knowledge/evidence/:id — 编辑单条证据
+// ============================================
+app.put('/knowledge/evidence/:id', async (req, res) => {
+  try {
+    const updates: any = {};
+    if (req.body.title !== undefined) updates.title = req.body.title;
+    if (req.body.snippet !== undefined) updates.snippet = req.body.snippet;
+    if (req.body.url !== undefined) updates.url = req.body.url;
+    if (req.body.credibility !== undefined) updates.credibility = req.body.credibility;
+    if (req.body.competitor_name !== undefined) updates.competitor_name = req.body.competitor_name;
+    if (req.body.dimension !== undefined) updates.dimension = req.body.dimension;
+
+    const { data, error } = await getSupabase().from('evidence').update(updates).eq('id', req.params.id).select().single();
+    if (error) return res.status(400).json({ error: '更新失败', details: error.message });
+    res.json({ success: true, message: '证据已更新', data });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ============================================
+// POST /knowledge/evidence — 手动添加证据
+// ============================================
+app.post('/knowledge/evidence', async (req, res) => {
+  try {
+    const { task_id, title, url, snippet, competitor_name, dimension, credibility } = req.body;
+    if (!task_id || !title) return res.status(400).json({ error: 'task_id 和 title 不能为空' });
+
+    const { data, error } = await getSupabase().from('evidence').insert({
+      task_id, title, url: url || '', snippet: snippet || '',
+      competitor_name: competitor_name || '通用', dimension: dimension || '通用',
+      credibility: credibility || 50, source: 'web',
+    }).select().single();
+    if (error) return res.status(400).json({ error: '添加失败', details: error.message });
+    res.status(201).json({ success: true, message: '证据已添加', data });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ============================================
+// DELETE /knowledge/task/:taskId — 删除整个调研文件夹的所有证据
+// ============================================
+app.delete('/knowledge/task/:taskId', async (req, res) => {
+  try {
+    const { error } = await getSupabase().from('evidence').delete().eq('task_id', req.params.taskId);
+    if (error) return res.status(400).json({ error: '删除失败', details: error.message });
+
+    // Also delete the task and its report
+    await getSupabase().from('reports').delete().eq('task_id', req.params.taskId);
+    await getSupabase().from('research_tasks').delete().eq('id', req.params.taskId);
+
+    res.json({ success: true, message: '文件夹及所有证据已删除' });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -333,8 +503,33 @@ app.get('/intelligence', async (_req, res) => {
   }
 });
 
+// ============================================
+// POST /prompts — 保存 Agent Prompt
+// ============================================
+app.post('/prompts', (req, res) => {
+  // 前端存储到 localStorage，后端仅做验证
+  const { expertId, prompt } = req.body;
+  if (!expertId || !prompt?.trim()) {
+    return res.status(400).json({ error: 'expertId 和 prompt 不能为空' });
+  }
+  res.json({ success: true, message: '提示词已接收（浏览器本地存储）' });
+});
+
+function extractDomain(url: string): string {
+  try { return new URL(url).hostname.replace('www.', ''); } catch { return '未知来源'; }
+}
+
 // ---- 404 ----
 app.use((_req, res) => { res.status(404).json({ error: 'Not Found' }); });
+
+// Vercel Serverless 不需要 listen，本地开发需要
+const PORT = process.env.PORT || 3001;
+if (process.env.VERCEL !== '1') {
+  app.listen(PORT, () => {
+    console.log(`\n🔬 Verdia AI API 已启动`);
+    console.log(`📍 http://localhost:${PORT}/api`);
+  });
+}
 
 export default app;
 
